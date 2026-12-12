@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Lumi</string>
+    <string name="download_channel_name">Descargas</string>
+    <string name="download_channel_description">Progreso de las descargas de Lumi</string>
+    <string name="playback_channel_name">Reproducción</string>
+    <string name="widget_label">Lumi</string>
+    <string name="widget_description">Controla tu música desde la pantalla de inicio</string>
+</resources>
