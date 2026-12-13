@@ -49,6 +49,7 @@ import com.lumi.player.ui.components.RoundIconButton
 import com.lumi.player.ui.components.ScreenTitle
 import com.lumi.player.ui.components.SectionHeader
 import com.lumi.player.ui.components.StatTile
+import com.lumi.player.ui.screens.settings.SettingSwitch
 import com.lumi.player.ui.theme.LumiBorderSoft
 import com.lumi.player.ui.theme.LumiLavender
 import com.lumi.player.ui.theme.LumiMint
@@ -67,6 +68,8 @@ fun StatsScreen(
     onSetPeriod: (StatsPeriod) -> Unit,
     onExportCsv: () -> Unit = {},
     onBack: () -> Unit = {},
+    cleanStats: Boolean = true,
+    onToggleCleanStats: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val summary = stats.summary
@@ -114,6 +117,18 @@ fun StatsScreen(
             Spacer(Modifier.height(16.dp))
         }
 
+        item {
+            LumiCard {
+                SettingSwitch(
+                    title = "Ignorar escuchas cortas",
+                    subtitle = "No cuenta canciones escuchadas menos de 20 segundos (skips accidentales).",
+                    checked = cleanStats,
+                    onChange = onToggleCleanStats,
+                )
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+
         if (!hasData) {
             item {
                 EmptyState(
@@ -123,7 +138,7 @@ fun StatsScreen(
                 )
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = tr("Se cuenta una reproducción a partir de los 3 segundos."),
+                    text = tr("Las escuchas muy cortas (skips) no cuentan en las estadísticas."),
                     style = MaterialTheme.typography.labelSmall,
                     color = LumiMutedDim,
                     textAlign = TextAlign.Center,
@@ -252,7 +267,7 @@ fun StatsScreen(
                     modifier = Modifier.size(14.dp),
                 )
                 Text(
-                    text = tr("Se cuenta una reproducción a partir de los 3 segundos."),
+                    text = tr("Las escuchas muy cortas (skips) no cuentan en las estadísticas."),
                     style = MaterialTheme.typography.labelSmall,
                     color = LumiMutedDim,
                 )

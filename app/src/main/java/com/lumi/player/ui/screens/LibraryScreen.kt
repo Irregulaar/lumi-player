@@ -10,9 +10,12 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -49,19 +52,25 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.lumi.player.data.db.ArtistProfileEntity
 import com.lumi.player.data.db.PlaylistEntity
 import com.lumi.player.data.db.TagEntity
@@ -768,30 +777,171 @@ private fun LibraryTrackList(
     onToggleSelect: (Track) -> Unit,
     empty: @Composable () -> Unit,
 ) {
-    LazyColumn(
-        state = state,
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 30.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        if (tracks.isEmpty()) {
-            item { empty() }
-        } else {
-            items(tracks, key = { it.key }) { track ->
-                Box(Modifier.animateItem()) {
-                    TrackRow(
-                        track = track,
-                        isCurrent = currentKey == track.key,
-                        isPlaying = isPlaying,
-                        isFavorite = track.key in favoriteKeys,
-                        selected = track.key in selection,
-                        onClick = {
-                            if (selectionMode) onToggleSelect(track) else onPlayTrack(track, tracks)
-                        },
-                        onLongClick = { onToggleSelect(track) },
-                        onToggleFavorite = { onToggleFavorite(track) },
-                    )
+    // Índice A-Z: se calcula sobre la lista tal como se muestra (mismo orden
+    // que el LazyColumn), guardando el primer índice de cada letra.
+    val sections = remember(tracks) { alphabetSections(tracks) }
+    val showIndexBar = tracks.size >= 24 && sections.size >= 3
+
+    // Letra activa: sección que contiene el primer ítem visible.
+    val activeLetter by remember(state, sections) {
+        derivedStateOf {
+            val firstVisible = state.firstVisibleItemIndex
+            sections.lastOrNull { it.firstIndex <= firstVisible }?.key
+        }
+    }
+    val scope = rememberCoroutineScope()
+
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = state,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 20.dp,
+                end = if (showIndexBar) 36.dp else 20.dp,
+                top = 8.dp,
+                bottom = 30.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (tracks.isEmpty()) {
+                item { empty() }
+            } else {
+                items(tracks, key = { it.key }) { track ->
+                    Box(Modifier.animateItem()) {
+                        TrackRow(
+                            track = track,
+                            isCurrent = currentKey == track.key,
+                            isPlaying = isPlaying,
+                            isFavorite = track.key in favoriteKeys,
+                            selected = track.key in selection,
+                            onClick = {
+                                if (selectionMode) onToggleSelect(track) else onPlayTrack(track, tracks)
+                            },
+                            onLongClick = { onToggleSelect(track) },
+                            onToggleFavorite = { onToggleFavorite(track) },
+                        )
+                    }
                 }
+            }
+        }
+
+        // Barra A-Z: último hijo => queda por encima de la lista y sólo
+        // intercepta gestos dentro de su propia área (28dp + 4dp de margen).
+        if (showIndexBar) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(start = 0.dp, top = 12.dp, end = 4.dp, bottom = 12.dp),
+            ) {
+                AlphabetIndexBar(
+                    sections = sections,
+                    activeKey = activeLetter,
+                    maxBarHeight = maxHeight,
+                    onScrub = { index -> scope.launch { state.scrollToItem(index) } },
+                    onTap = { index -> scope.launch { state.animateScrollToItem(index) } },
+                )
+            }
+        }
+    }
+}
+
+/** Sección del índice A-Z: letra visible y primer ítem que le corresponde. */
+private data class AlphabetSection(val key: Char, val firstIndex: Int)
+
+/** Letra de índice de un título: primera letra en mayúscula o '#' si no es A-Z. */
+private fun alphabetKeyOf(title: String): Char {
+    val first = title.trim().firstOrNull()?.uppercaseChar() ?: return '#'
+    return if (first in 'A'..'Z') first else '#'
+}
+
+/**
+ * Construye las secciones en el orden en que aparecen los ítems de la lista
+ * mostrada, conservando el primer índice de cada letra.
+ */
+private fun alphabetSections(tracks: List<Track>): List<AlphabetSection> {
+    val firstIndexByKey = LinkedHashMap<Char, Int>()
+    tracks.forEachIndexed { index, track ->
+        val key = alphabetKeyOf(track.title)
+        if (!firstIndexByKey.containsKey(key)) {
+            firstIndexByKey[key] = index
+        }
+    }
+    return firstIndexByKey.map { (key, index) -> AlphabetSection(key, index) }
+}
+
+@Composable
+private fun AlphabetIndexBar(
+    sections: List<AlphabetSection>,
+    activeKey: Char?,
+    maxBarHeight: Dp,
+    onScrub: (Int) -> Unit,
+    onTap: (Int) -> Unit,
+) {
+    val count = sections.size.coerceAtLeast(1)
+    // Cada letra ocupa como máximo 15dp; si la pantalla es baja, se reparte.
+    val slotHeight = (maxBarHeight / count.toFloat()).coerceIn(6.dp, 15.dp)
+    val currentOnScrub by rememberUpdatedState(onScrub)
+    val currentOnTap by rememberUpdatedState(onTap)
+
+    Column(
+        modifier = Modifier
+            .width(28.dp)
+            .height(slotHeight * count)
+            .clip(RoundedCornerShape(12.dp))
+            .background(LumiSurface.copy(alpha = 0.55f))
+            .pointerInput(sections) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val barHeight = size.height.toFloat().coerceAtLeast(1f)
+                    fun indexAt(y: Float): Int =
+                        ((y / barHeight) * count).toInt().coerceIn(0, count - 1)
+
+                    var dragged = false
+                    var lastScrubbed = -1
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            change.consume()
+                            break
+                        }
+                        if (!dragged &&
+                            (change.position - down.position).getDistance() >
+                            viewConfiguration.touchSlop
+                        ) {
+                            dragged = true
+                        }
+                        if (dragged) {
+                            val index = indexAt(change.position.y)
+                            if (index != lastScrubbed) {
+                                lastScrubbed = index
+                                currentOnScrub(sections[index].firstIndex)
+                            }
+                            change.consume()
+                        }
+                    }
+                    // Toque sin arrastre: desplazamiento animado (suave).
+                    if (!dragged) {
+                        currentOnTap(sections[indexAt(down.position.y)].firstIndex)
+                    }
+                }
+            },
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        sections.forEach { section ->
+            val active = section.key == activeKey
+            Box(
+                modifier = Modifier.height(slotHeight),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = section.key.toString(),
+                    fontSize = 10.sp,
+                    lineHeight = 10.sp,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (active) LumiPink else LumiMuted,
+                )
             }
         }
     }

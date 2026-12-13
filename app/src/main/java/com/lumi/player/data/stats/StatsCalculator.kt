@@ -54,15 +54,25 @@ data class StatsSummary(
 
 const val MIN_COUNTED_PLAY_MS = 3_000L
 
+/**
+ * Con "estadísticas limpias" activadas se ignoran las escuchas por debajo de
+ * este umbral en todos los agregados: canciones y artistas top, totales,
+ * conteos y el gráfico diario. 20 s descarta skips accidentales sin borrar
+ * escuchas reales cortas.
+ */
+const val CLEAN_MIN_LISTEN_MS = 20_000L
+
 fun calculateStats(
     events: List<ListeningEvent>,
     favoritesCount: Int,
     nowMs: Long,
     period: StatsPeriod,
     timeZone: TimeZone = TimeZone.getDefault(),
+    cleanStats: Boolean = true,
 ): StatsSummary {
     val cutoff = period.days?.let { days -> nowMs - days * 24L * 60L * 60L * 1000L } ?: Long.MIN_VALUE
-    val counted = events.filter { it.listenedMs >= MIN_COUNTED_PLAY_MS }
+    val minListenMs = if (cleanStats) CLEAN_MIN_LISTEN_MS else MIN_COUNTED_PLAY_MS
+    val counted = events.filter { it.listenedMs >= minListenMs }
     val inPeriod = counted.filter { it.playedAt >= cutoff }
 
     val totalListened = inPeriod.sumOf { it.listenedMs }

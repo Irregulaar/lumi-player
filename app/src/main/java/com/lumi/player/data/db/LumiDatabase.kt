@@ -18,8 +18,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SongTagEntity::class,
         PlaylistEntity::class,
         PlaylistTrackEntity::class,
+        TrackGainEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 @TypeConverters(Converters::class)
@@ -32,6 +33,7 @@ abstract class LumiDatabase : RoomDatabase() {
     abstract fun songTagDao(): SongTagDao
     abstract fun playlistDao(): PlaylistDao
     abstract fun playlistTrackDao(): PlaylistTrackDao
+    abstract fun trackGainDao(): TrackGainDao
 
     companion object {
         /**
@@ -95,13 +97,27 @@ abstract class LumiDatabase : RoomDatabase() {
             }
         }
 
+        /** Additive 2 -> 3 migration: creates the loudness / gain table. */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `track_gains` (" +
+                        "`trackKey` TEXT NOT NULL, " +
+                        "`gainDb` REAL NOT NULL, " +
+                        "`loudnessLufs` REAL NOT NULL, " +
+                        "`updatedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`trackKey`))",
+                )
+            }
+        }
+
         fun build(context: Context): LumiDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 LumiDatabase::class.java,
                 "lumi.db",
             )
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build()
     }
 }

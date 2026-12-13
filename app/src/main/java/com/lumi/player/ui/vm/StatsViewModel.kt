@@ -41,7 +41,8 @@ class StatsViewModel(application: Application) : AndroidViewModel(application) {
         statsRepository.events,
         app.container.favorites.count,
         _period,
-    ) { events, favorites, period ->
+        app.container.settings.cleanStats.state,
+    ) { events, favorites, period, clean ->
         StatsUiState(
             period = period,
             summary = calculateStats(
@@ -49,8 +50,9 @@ class StatsViewModel(application: Application) : AndroidViewModel(application) {
                 favoritesCount = favorites,
                 nowMs = System.currentTimeMillis(),
                 period = period,
+                cleanStats = clean,
             ),
-            hasAnyData = events.any { it.listenedMs >= 3_000L },
+            hasAnyData = events.any { it.listenedMs >= if (clean) 20_000L else 3_000L },
         )
     }.stateIn(
         viewModelScope,

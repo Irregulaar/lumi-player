@@ -67,6 +67,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -643,9 +644,12 @@ fun AudioSection(
     player: PlayerUiState,
     onBack: () -> Unit,
     onSetSpeed: (Float) -> Unit,
+    loudnessScanProgress: String? = null,
+    onAnalyzeLoudness: () -> Unit = {},
 ) {
     val eq by AudioFx.state.collectAsStateWithLifecycle()
     val crossfadeMs by settings.crossfadeMs.state.collectAsStateWithLifecycle()
+    val volumeNormalization by settings.volumeNormalization.state.collectAsStateWithLifecycle()
 
     SectionScaffold(title = "Audio", onBack = onBack) {
         SectionLabel("Velocidad de reproducción")
@@ -686,6 +690,31 @@ fun AudioSection(
             }
         }
         SectionNote("Fundido de salida/entrada entre canciones. 0 = desactivado.")
+
+        SectionLabel("Volumen")
+        SettingSwitch(
+            title = "Normalizar volumen",
+            subtitle = "Iguala el volumen entre canciones según el análisis de tu biblioteca. " +
+                "Requiere analizar primero.",
+            checked = volumeNormalization,
+            onChange = { settings.volumeNormalization.set(it) },
+        )
+        LumiGhostButton(
+            text = tr("Analizar biblioteca"),
+            onClick = { if (loudnessScanProgress == null) onAnalyzeLoudness() },
+            modifier = Modifier
+                .fillMaxWidth()
+                .alpha(if (loudnessScanProgress == null) 1f else 0.5f),
+        )
+        loudnessScanProgress?.let { progress ->
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = progress,
+                style = MaterialTheme.typography.labelSmall,
+                color = LumiMuted,
+            )
+        }
+        Spacer(Modifier.height(14.dp))
 
         SectionLabel("Ecualizador")
         if (!eq.available) {
@@ -733,8 +762,30 @@ fun InterfaceSection(settings: SettingsStore, onBack: () -> Unit) {
     val showMiniPlayer by settings.showMiniPlayer.state.collectAsStateWithLifecycle()
     val showNavLabels by settings.showNavLabels.state.collectAsStateWithLifecycle()
     val continueListening by settings.continueListening.state.collectAsStateWithLifecycle()
+    val textScale by settings.textScale.state.collectAsStateWithLifecycle()
 
     SectionScaffold(title = "Interfaz de usuario", onBack = onBack) {
+        SectionLabel("Tamaño del texto")
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            listOf(
+                1.0f to "Normal",
+                1.15f to "Grande",
+                1.3f to "Muy grande",
+            ).forEach { (scale, label) ->
+                LumiFilterChip(
+                    text = tr(label),
+                    selected = abs(textScale - scale) < 0.01f,
+                    onClick = { settings.textScale.set(scale) },
+                )
+            }
+        }
+        SectionNote("Aplica a toda la app al instante.")
+
         SectionLabel("Biblioteca")
         SettingSwitch(
             title = "Mostrar videos",
@@ -1192,6 +1243,7 @@ fun AdvancedSection(
     onClearFavorites: () -> Unit,
     onExportBackup: () -> Unit = {},
     onImportBackup: () -> Unit = {},
+    onCheckForUpdates: () -> Unit = {},
 ) {
     val onlyWifi by settings.onlyWifiDownloads.state.collectAsStateWithLifecycle()
     var confirmStats by remember { mutableStateOf(false) }
@@ -1259,6 +1311,20 @@ fun AdvancedSection(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        SectionLabel(tr("Actualizaciones"))
+        LumiCard {
+            Column {
+                LumiGhostButton(
+                    text = tr("Buscar actualizaciones"),
+                    onClick = onCheckForUpdates,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                SectionNote("Revisa si hay una versión nueva de Lumi y te avisa para descargarla.")
             }
         }
 

@@ -1,20 +1,28 @@
 package com.lumi.player.ui.vm
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.lumi.player.LumiApplication
 import com.lumi.player.data.AppLanguage
 import com.lumi.player.data.VisualizerStyle
+import com.lumi.player.data.audio.LoudnessAnalyzer
 import com.lumi.player.data.db.ArtistProfileEntity
 import com.lumi.player.data.db.PlaylistEntity
 import com.lumi.player.data.db.PlaylistTrackEntity
 import com.lumi.player.data.db.SongTagEntity
 import com.lumi.player.data.db.TagEntity
+import com.lumi.player.data.media.MediaStoreRepository
+import com.lumi.player.data.repo.LoudnessRepository
 import com.lumi.player.data.stats.ListeningEvent
 import com.lumi.player.data.yt.YoutubeEngine
 import com.lumi.player.ui.theme.LumiThemePreset
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -26,6 +34,58 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     private val context = application.applicationContext
 
     val engine = YoutubeEngine.state
+
+    private val _loudnessScanProgress = MutableStateFlow<String?>(null)
+    /** Non-null while a loudness scan runs, e.g. "3/120 · Título". */
+    val loudnessScanProgress: StateFlow<String?> = _loudnessScanProgress
+
+    private var loudnessScanJob: Job? = null
+
+    /**
+     * Analyses every local non-video track and persists its gain
+     * (trackKey -> (lufs, gainDb)) in batches while reporting progress.
+     * No-op when a scan is already running; safe to cancel at any time.
+     */
+    fun startLoudnessScan() {
+        if (loudnessScanJob?.isActive == true) return
+        loudnessScanJob = viewModelScope.launch {
+            try {
+                val tracks = runCatching {
+                    MediaStoreRepository.scan(context).tracks.filter { !it.isVideo }
+                }.getOrNull().orEmpty()
+                if (tracks.isEmpty()) return@launch
+
+                val analyzer = LoudnessAnalyzer()
+                val repository = app.container.loudness
+                val pending = LinkedHashMap<String, Pair<Double, Double>>()
+                var index = 0
+                for (track in tracks) {
+                    ensureActive()
+                    index++
+                    _loudnessScanProgress.value = "$index/${tracks.size} · ${track.displayTitle}"
+
+                    val lufs = analyzer.analyze(context, Uri.parse(track.uri))
+                    if (lufs != null && lufs.isFinite()) {
+                        pending[track.key] = lufs to LoudnessRepository.gainFor(lufs)
+                    }
+                    // Flush every ~10 tracks so cancelling keeps partial results.
+                    if (pending.size >= 10) {
+                        repository.putGains(pending.toMap())
+                        pending.clear()
+                    }
+                }
+                if (pending.isNotEmpty()) repository.putGains(pending.toMap())
+            } finally {
+                _loudnessScanProgress.value = null
+            }
+        }
+    }
+
+    /** Cancels a running loudness scan; already-persisted batches are kept. */
+    fun stopLoudnessScan() {
+        loudnessScanJob?.cancel()
+        _loudnessScanProgress.value = null
+    }
 
     fun updateEngine() {
         viewModelScope.launch { YoutubeEngine.update(context) }

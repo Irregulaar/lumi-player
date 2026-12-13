@@ -104,6 +104,7 @@ class SettingsStore(context: Context) {
     val showVideos = BoolPref("show_videos", true)
 
     // ---- Interfaz ----------------------------------------------------------
+    val textScale = FloatPref("text_scale", 1.0f)
     val showMiniPlayer = BoolPref("show_mini_player", true)
     val continueListening = BoolPref("continue_listening", true)
     val lastQueueJson = StringPref("last_queue_json", "")
@@ -120,6 +121,8 @@ class SettingsStore(context: Context) {
     val dynamicPlayerBackground = BoolPref("player_dynamic_bg", true)
     val dynamicPalette = BoolPref("dynamic_palette", true)
     val crossfadeMs = LongPref("crossfade_ms", 0L)
+    val volumeNormalization = BoolPref("volume_normalization", true)
+    val sleepFadeOut = BoolPref("sleep_fade_out", true)
     val onlyWifiDownloads = BoolPref("only_wifi_downloads", false)
     val downloadsPaused = BoolPref("downloads_paused", false)
     val playbackSpeed = FloatPref("playback_speed", 1f)
@@ -143,6 +146,13 @@ class SettingsStore(context: Context) {
     val batteryHeadphonePause = BoolPref("battery_headphone_pause", true)
     val batteryLongSession = BoolPref("battery_long_session", false)
     val batteryLongSessionMinutes = LongPref("battery_long_session_minutes", 180L)
+
+    // ---- Actualizaciones ----------------------------------------------------
+    val lastUpdateCheckAtMs = LongPref("last_update_check_ms", 0L)
+    val dismissedUpdateCode = LongPref("dismissed_update_code", 0L)
+
+    // ---- Estadísticas -------------------------------------------------------
+    val cleanStats = BoolPref("clean_stats", true)
 
     fun finishOnboarding() = onboardingDone.set(true)
 }

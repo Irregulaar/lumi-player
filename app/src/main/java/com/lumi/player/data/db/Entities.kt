@@ -90,6 +90,14 @@ data class PlaylistTrackEntity(
     val addedAt: Long,
 )
 
+@Entity(tableName = "track_gains")
+data class TrackGainEntity(
+    @PrimaryKey val trackKey: String,
+    val gainDb: Double,
+    val loudnessLufs: Double,
+    val updatedAt: Long,
+)
+
 @Entity(
     tableName = "downloads",
     indices = [Index("status"), Index("createdAt")],

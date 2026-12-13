@@ -103,6 +103,8 @@ no browser, no hassle. 🎧</p>
   mode, audio-only video when locked, efficient timer, download care on low
   battery, pause on headphone disconnect, and an optional long-idle-session
   fade-out limit).
+- **In-app updates**: automatic daily check (also manual in Settings) with SHA-256-verified download and one-tap install.
+- **Volume normalization** (per-song loudness analysis), **duplicate finder**, **A–Z index bar**, **global text-size scaling**, **sleep-timer fade-out** and **clean stats** (ignore listens under 20 s).
 - Listening stats with CSV export, JSON backup/restore (settings, favorites,
   tags, playlists, artists), "continue listening" on launch and in-app
   yt-dlp engine updates from Settings.
@@ -113,8 +115,8 @@ no browser, no hassle. 🎧</p>
 
 1. Download the APK of the latest version from
    [**Releases**](https://github.com/Irregulaar/lumi-player/releases):
-   - `Lumi-1.9.6-arm64.apk` — most current phones.
-   - `Lumi-1.9.6-armv7.apk` — older 32-bit devices.
+   - `Lumi-1.9.7-arm64.apk` — most current phones.
+   - `Lumi-1.9.7-armv7.apk` — older 32-bit devices.
 2. On your phone, allow installs from unknown sources for the downloaded
    file and open the APK.
 3. Updates install on top of older versions (same signature, nothing lost).

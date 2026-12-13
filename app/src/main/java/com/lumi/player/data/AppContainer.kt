@@ -5,6 +5,7 @@ import com.lumi.player.data.db.LumiDatabase
 import com.lumi.player.data.repo.CollectionsRepository
 import com.lumi.player.data.repo.DownloadRepository
 import com.lumi.player.data.repo.FavoritesRepository
+import com.lumi.player.data.repo.LoudnessRepository
 import com.lumi.player.data.repo.StatsRepository
 
 class AppContainer(context: Context) {
@@ -19,6 +20,7 @@ class AppContainer(context: Context) {
         database.playlistTrackDao(),
     )
     val stats = StatsRepository(database.playEventDao())
+    val loudness = LoudnessRepository(database.trackGainDao())
     val downloads = DownloadRepository(
         context.applicationContext,
         database.downloadDao(),

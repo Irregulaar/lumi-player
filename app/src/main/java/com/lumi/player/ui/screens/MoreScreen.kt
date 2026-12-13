@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.CopyAll
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Timer
@@ -60,6 +61,7 @@ fun MoreScreen(
     onOpenSettings: () -> Unit,
     onOpenTimer: (() -> Unit)? = null,
     onOpenWidgets: (() -> Unit)? = null,
+    onOpenDuplicates: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -94,6 +96,12 @@ fun MoreScreen(
             subtitle = tr("Cola de descargas de YouTube"),
             icon = Icons.Rounded.Download,
             onClick = onOpenDownloads,
+        ),
+        MoreCategory(
+            title = tr("Duplicados"),
+            subtitle = tr("Encontrá canciones repetidas en tu biblioteca"),
+            icon = Icons.Rounded.CopyAll,
+            onClick = onOpenDuplicates,
         ),
         MoreCategory(
             title = tr("Temporizador"),

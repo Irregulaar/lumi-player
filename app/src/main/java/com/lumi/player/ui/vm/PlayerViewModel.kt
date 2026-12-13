@@ -2,6 +2,7 @@ package com.lumi.player.ui.vm
 
 import android.app.Application
 import android.content.ComponentName
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -19,6 +20,7 @@ import com.lumi.player.playback.toMediaItem
 import com.lumi.player.playback.toTrack
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,6 +29,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Modo del temporizador de apagado: por minutos o por cantidad de canciones. */
 enum class SleepMode { MINUTES, SONGS }
@@ -66,7 +70,21 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var lastSavedKey: String? = null
     private var restoredLast = false
     private var sleepJob: Job? = null
+    private var fadeJob: Job? = null
     private val pendingActions = mutableListOf<(MediaController) -> Unit>()
+
+    /**
+     * Serializa todos los comandos de transporte lanzados con [withController].
+     * El [Mutex] de kotlinx es FIFO, así que los toques rápidos se aplican en
+     * orden y nunca se solapan sobre el controlador.
+     */
+    private val transportMutex = Mutex()
+
+    /** Índice objetivo del último salto encadenado (-1 = ninguno pendiente). */
+    private var desiredSkipIndex = -1
+
+    /** uptime del último salto encadenado, para el timeout de seguridad. */
+    private var desiredSkipAtMs = 0L
 
     private val _state = MutableStateFlow(PlayerUiState())
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
@@ -84,13 +102,18 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            // El salto encadenado ya llegó a su destino: dejamos de arrastrarlo.
+            if (desiredSkipIndex >= 0 && controller?.currentMediaItemIndex == desiredSkipIndex) {
+                desiredSkipIndex = -1
+            }
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
                 val snapshot = _state.value
                 // Cuenta la canción actual: al pasar a la siguiente se descuenta una.
                 if (snapshot.sleepMode == SleepMode.SONGS && snapshot.sleepSongsRemaining > 0) {
                     val left = snapshot.sleepSongsRemaining - 1
                     if (left <= 0) {
-                        controller?.pause()
+                        // Fin del temporizador por canciones: fundido o pausa directa.
+                        stopForSleep(controller)
                         _state.update {
                             it.copy(
                                 sleepMode = SleepMode.MINUTES,
@@ -140,7 +163,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 controller = connected
                 connected.addListener(listener)
-                pendingActions.toList().forEach { action -> runCatching { action(connected) } }
+                pendingActions.toList().forEach { action -> enqueueTransport(action) }
                 pendingActions.clear()
                 restoreLastIfNeeded(connected)
                 refresh(buildQueue = true)
@@ -150,18 +173,41 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
+    /**
+     * Ejecuta comandos de transporte en serie sobre el [MediaController].
+     *
+     * Antes cada comando se enviaba directo al controlador; con toques rápidos
+     * en next/previous el controlador todavía reportaba el estado anterior
+     * (transición/buffering en curso) y los seeks acababan descartados o
+     * aplicados a un índice equivocado. Ahora todo pasa por [transportMutex].
+     */
     private fun withController(action: (MediaController) -> Unit) {
-        val connected = controller
-        if (connected != null) {
-            action(connected)
+        if (controller != null) {
+            enqueueTransport(action)
         } else {
             pendingActions += action
         }
     }
 
+    /**
+     * Encola [action] en el hilo principal. Con el [Mutex] libre la acción se
+     * ejecuta de forma inmediata (no se difiere), así que no añade latencia al
+     * toque; si hay otra en curso, espera su turno en orden FIFO.
+     */
+    private fun enqueueTransport(action: (MediaController) -> Unit) {
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            transportMutex.withLock {
+                val player = controller ?: return@withLock
+                runCatching { action(player) }
+            }
+        }
+    }
+
     fun playTracks(tracks: List<Track>, startIndex: Int, shuffle: Boolean = false) {
         if (tracks.isEmpty()) return
+        cancelSleepFade()
         withController { player ->
+            desiredSkipIndex = -1
             val index = startIndex.coerceIn(0, tracks.lastIndex)
             player.shuffleModeEnabled = shuffle
             player.setMediaItems(
@@ -177,6 +223,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun playSingle(track: Track) = playTracks(listOf(track), 0)
 
     fun togglePlayPause() {
+        cancelSleepFade()
         withController { player ->
             when {
                 player.isPlaying -> player.pause()
@@ -193,36 +240,103 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun next() {
+        cancelSleepFade()
         withController { player ->
-            when {
-                player.hasNextMediaItem() -> player.seekToNextMediaItem()
-                player.repeatMode == Player.REPEAT_MODE_ALL && player.mediaItemCount > 0 -> {
-                    player.seekTo(0, 0L)
-                    player.play()
-                }
+            val count = player.mediaItemCount
+            if (count <= 0) {
+                desiredSkipIndex = -1
+                return@withController
             }
+            val pending = pendingSkipIndex()
+            // Solo hay "vuelo": pedimos un índice al que el controlador todavía
+            // no ha llegado. Ahí no podemos preguntarle el siguiente (nos daría
+            // el mismo destino otra vez), así que encadenamos el índice.
+            val inFlight = pending >= 0 && pending != player.currentMediaItemIndex
+            val target = when {
+                inFlight && pending < count - 1 -> pending + 1
+                inFlight && player.repeatMode == Player.REPEAT_MODE_ALL -> 0
+                inFlight -> C.INDEX_UNSET
+                // Sincronizado: delegamos en ExoPlayer, que respeta shuffle,
+                // repeat-all (vuelta al inicio) y repeat-one (reinicia la actual).
+                else -> player.nextMediaItemIndex
+            }
+            if (target == C.INDEX_UNSET) return@withController
+            skipTo(player, target, pending)
         }
     }
 
     fun previous() {
+        cancelSleepFade()
         withController { player ->
-            if (player.currentPosition > 4_000L) {
-                player.seekTo(0L)
-            } else if (player.hasPreviousMediaItem()) {
-                player.seekToPreviousMediaItem()
-            } else if (player.mediaItemCount > 0) {
-                player.seekTo(0L)
+            val count = player.mediaItemCount
+            if (count <= 0) {
+                desiredSkipIndex = -1
+                return@withController
             }
+            val pending = pendingSkipIndex()
+            // Reiniciar solo si no hay salto pendiente: justo después de un
+            // previous la posición reportada sigue siendo la de la canción
+            // anterior (> 4 s) y el reinicio se "comía" el toque.
+            if (pending < 0 && player.currentPosition > PREVIOUS_RESTART_MS) {
+                player.seekTo(0L)
+                return@withController
+            }
+            val inFlight = pending >= 0 && pending != player.currentMediaItemIndex
+            val target = when {
+                inFlight && pending > 0 -> pending - 1
+                inFlight && player.repeatMode == Player.REPEAT_MODE_ALL -> count - 1
+                inFlight -> 0
+                else -> {
+                    val previous = player.previousMediaItemIndex
+                    if (previous == C.INDEX_UNSET) 0 else previous
+                }
+            }
+            skipTo(player, target, pending)
         }
     }
 
+    /**
+     * Registra [target] como destino del salto encadenado y lo aplica una sola
+     * vez. Si ya lo habíamos pedido, o el controlador ya está en ese índice con
+     * un salto en curso, no se vuelve a pedir: repetir el seek reiniciaría la
+     * canción a mitad de la transición.
+     */
+    private fun skipTo(player: MediaController, target: Int, pending: Int) {
+        if (target < 0 || target >= player.mediaItemCount) return
+        val alreadyRequested = pending == target
+        val alreadyThere = pending >= 0 && player.currentMediaItemIndex == target
+        if (!alreadyRequested && !alreadyThere) {
+            player.seekTo(target, 0L)
+        }
+        desiredSkipIndex = target
+        desiredSkipAtMs = SystemClock.uptimeMillis()
+    }
+
+    /**
+     * Objetivo pendiente vigente, o -1 si no hay ninguno. Si pasaron más de
+     * [SKIP_TIMEOUT_MS] la transición nunca llegó (servicio reiniciado, seek
+     * descartado...): se descarta y el próximo comando recalcula desde el
+     * reproductor.
+     */
+    private fun pendingSkipIndex(): Int {
+        if (desiredSkipIndex < 0) return -1
+        if (SystemClock.uptimeMillis() - desiredSkipAtMs > SKIP_TIMEOUT_MS) {
+            desiredSkipIndex = -1
+            return -1
+        }
+        return desiredSkipIndex
+    }
+
     fun seekTo(positionMs: Long) {
+        cancelSleepFade()
         withController { it.seekTo(positionMs.coerceAtLeast(0L)) }
     }
 
     fun seekToQueueIndex(index: Int) {
+        cancelSleepFade()
         withController { player ->
             if (index in 0 until player.mediaItemCount) {
+                desiredSkipIndex = -1
                 player.seekTo(index, 0L)
                 player.play()
             }
@@ -258,6 +372,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setSleepTimer(minutes: Int) {
+        cancelSleepFade()
         val endsAt = System.currentTimeMillis() + minutes.coerceAtLeast(1) * 60_000L
         _state.update {
             it.copy(
@@ -275,6 +390,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setSleepTimerSongs(count: Int) {
+        cancelSleepFade()
         _state.update {
             it.copy(
                 sleepTimerEndsAtMs = 0L,
@@ -289,6 +405,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun cancelSleepTimer() {
         sleepJob?.cancel()
         sleepJob = null
+        cancelSleepFade()
         _state.update {
             it.copy(
                 sleepTimerEndsAtMs = 0L,
@@ -420,6 +537,67 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         return settings.batterySaver.state.value && settings.batteryTimerEfficient.state.value
     }
 
+    /** Fundido de apagado activado en ajustes (por defecto sí). */
+    private fun sleepFadeOutEffective(): Boolean =
+        runCatching { app.container.settings.sleepFadeOut.state.value }.getOrDefault(true)
+
+    /**
+     * Apagado del temporizador (minutos o canciones). Con el fundido activo
+     * baja el volumen durante [SLEEP_FADE_MS] y pausa al final; si no, pausa
+     * de inmediato como siempre.
+     */
+    private fun stopForSleep(player: MediaController?) {
+        if (player == null) return
+        // Ya hay un fundido en curso: no lo cortamos ni pausamos de golpe.
+        if (fadeJob != null) return
+        val playing = runCatching { player.isPlaying }.getOrDefault(false)
+        if (!playing || !sleepFadeOutEffective()) {
+            runCatching { player.pause() }
+            return
+        }
+        startSleepFadeOut(player)
+    }
+
+    /**
+     * Fundido de apagado: 30 s en pasos de 500 ms bajando el volumen desde el
+     * valor actual. Al terminar pausa y restaura el volumen a 1f.
+     */
+    private fun startSleepFadeOut(player: MediaController) {
+        val startVolume = runCatching { player.volume }.getOrDefault(1f).coerceIn(0f, 1f)
+        val steps = (SLEEP_FADE_MS / SLEEP_FADE_STEP_MS).toInt().coerceAtLeast(1)
+        val job = viewModelScope.launch(Dispatchers.Main.immediate) {
+            try {
+                for (step in 1..steps) {
+                    delay(SLEEP_FADE_STEP_MS)
+                    val progress = step.toFloat() / steps
+                    val target = (startVolume * (1f - progress)).coerceIn(0f, 1f)
+                    val current = controller
+                    if (current != null) runCatching { current.volume = target }
+                }
+                val current = controller
+                if (current != null) runCatching { current.pause() }
+            } finally {
+                // También al cancelar: el volumen vuelve a la normalidad.
+                val current = controller
+                if (current != null) runCatching { current.volume = 1f }
+            }
+        }
+        fadeJob = job
+        job.invokeOnCompletion { if (fadeJob === job) fadeJob = null }
+    }
+
+    /**
+     * Cualquier toque de transporte cancela el fundido y devuelve el volumen.
+     * Las transiciones automáticas de canción no lo llaman: el fundido sigue.
+     */
+    private fun cancelSleepFade() {
+        val job = fadeJob ?: return
+        fadeJob = null
+        job.cancel()
+        val current = controller ?: return
+        runCatching { current.volume = 1f }
+    }
+
     /**
      * Con el modo eficiente activo el temporizador se cumple con un único Job
      * que duerme hasta [PlayerUiState.sleepTimerEndsAtMs]. Se cancela al
@@ -436,7 +614,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             delay((endsAt - System.currentTimeMillis()).coerceAtLeast(0L))
             // Solo apaga si el temporizador sigue siendo el mismo (no fue reemplazado).
             if (_state.value.sleepTimerEndsAtMs == endsAt) {
-                controller?.pause()
+                stopForSleep(controller)
                 _state.update { it.copy(sleepTimerEndsAtMs = 0L) }
             }
         }
@@ -462,7 +640,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     sleepJob = null
                     val sleepEndsAt = _state.value.sleepTimerEndsAtMs
                     if (sleepEndsAt > 0L && System.currentTimeMillis() >= sleepEndsAt) {
-                        if (player.isPlaying) player.pause()
+                        stopForSleep(player)
                         _state.update { it.copy(sleepTimerEndsAtMs = 0L) }
                         continue
                     }
@@ -483,9 +661,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        fadeJob?.cancel()
+        fadeJob = null
         controller?.removeListener(listener)
         controller = null
         MediaController.releaseFuture(controllerFuture)
         super.onCleared()
+    }
+
+    private companion object {
+        /** Tiempo máximo que un salto encadenado puede quedar pendiente. */
+        const val SKIP_TIMEOUT_MS = 600L
+
+        /** Posición a partir de la cual "anterior" reinicia la canción. */
+        const val PREVIOUS_RESTART_MS = 4_000L
+
+        /** Duración total del fundido de apagado del temporizador. */
+        const val SLEEP_FADE_MS = 30_000L
+
+        /** Paso del fundido: el volumen se recalcula cada 500 ms. */
+        const val SLEEP_FADE_STEP_MS = 500L
     }
 }

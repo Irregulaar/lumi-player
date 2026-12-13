@@ -18,17 +18,23 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.lumi.player.LumiApplication
 import com.lumi.player.MainActivity
 import com.lumi.player.widget.LumiWidgetProvider
+import kotlin.math.pow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -44,6 +50,16 @@ class PlaybackService : MediaSessionService() {
 
     @Volatile
     private var transitionAtMs: Long = 0L
+
+    // ---- Normalización de volumen -----------------------------------------
+    // Ganancia (dB) por pista, calculada fuera del servicio. Se cachea en
+    // memoria; el volumen real lo aplica `gainProcessor` dentro del AudioSink
+    // (player.volume solo admite 0..1 y no puede realzar pistas bajas).
+    @Volatile
+    private var gainsMap: Map<String, Double> = emptyMap()
+
+    /** Etapa de ganancia PCM insertada en el AudioSink del player. */
+    private var gainProcessor: GainAudioProcessor? = null
 
     // ---- Ahorro de batería -------------------------------------------------
     // Audio "limpio" en segundo plano: se desactivan EQ/skip-silence mientras
@@ -93,6 +109,7 @@ class PlaybackService : MediaSessionService() {
             .build()
 
         val exoPlayer = ExoPlayer.Builder(this)
+            .setRenderersFactory(createRenderersFactory())
             .build()
             .apply {
                 setAudioAttributes(audioAttributes, true)
@@ -111,7 +128,16 @@ class PlaybackService : MediaSessionService() {
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 transitionAtMs = android.os.SystemClock.elapsedRealtime()
+                runCatching { applyGainForCurrentItem() }
                 updateWidget()
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                // Tras buffering (o reconfigurar el pipeline) se re-sincroniza el
+                // factor de ganancia con la pista actual.
+                if (playbackState == Player.STATE_READY) {
+                    runCatching { applyGainForCurrentItem() }
+                }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -160,6 +186,21 @@ class PlaybackService : MediaSessionService() {
         crossfadeMs = app.container.settings.crossfadeMs.state.value
         scope.launch {
             app.container.settings.crossfadeMs.state.collect { crossfadeMs = it }
+        }
+        // Normalización de volumen: caché de ganancias + re-aplicar al cambiar
+        // el ajuste maestro (apagarlo en caliente devuelve 0 dB al instante).
+        scope.launch {
+            app.container.loudness.gains
+                .flowOn(Dispatchers.IO)
+                .collect { gains ->
+                    gainsMap = gains
+                    runCatching { applyGainForCurrentItem() }
+                }
+        }
+        scope.launch {
+            app.container.settings.volumeNormalization.state.collect {
+                runCatching { applyGainForCurrentItem() }
+            }
         }
         scope.launch {
             while (isActive) {
@@ -231,10 +272,58 @@ class PlaybackService : MediaSessionService() {
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
+    /**
+     * Factoría de renderers con un [DefaultAudioSink] propio cuyo pipeline incluye
+     * [GainAudioProcessor] (la etapa de normalización). Se replican exactamente los
+     * flags que usa [DefaultRenderersFactory] por defecto para no cambiar el resto
+     * del comportamiento de audio (float output, playback params, decodificadores).
+     */
+    private fun createRenderersFactory(): DefaultRenderersFactory {
+        val processor = GainAudioProcessor()
+        gainProcessor = processor
+        return object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink = DefaultAudioSink.Builder(context)
+                .setAudioProcessors(arrayOf<AudioProcessor>(processor))
+                .setEnableFloatOutput(enableFloatOutput)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .build()
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Los intents de mando de MediaSessionService también pasan por aquí.
         markActivity()
         return super.onStartCommand(intent, flags, startId)
+    }
+
+    // ---- Normalización de volumen -----------------------------------------
+
+    /**
+     * Calcula la ganancia de la pista actual y la aplica a [GainAudioProcessor].
+     *
+     * La clave es la MISMA que usa el resto de la app para una pista
+     * (`MediaItem.toTrack().key`: extra `lumi.track_key`, luego `mediaId`,
+     * luego la uri). Es la que usa [PlaybackRecorder] para estadísticas, así
+     * que las ganancias del contenedor `loudness` casan con ella.
+     *
+     * `player.volume` queda solo para los fundidos: la normalización va en la
+     * etapa PCM del AudioSink, que sí puede realzar por encima de 0 dB.
+     * Ajuste apagado (o sin entrada para la pista) = 1f = passthrough.
+     */
+    private fun applyGainForCurrentItem() {
+        runCatching {
+            val p = player ?: return
+            val key = p.currentMediaItem?.toTrack()?.key
+            val enabled = settings.volumeNormalization.state.value
+            val gainDb = if (enabled && key != null) gainsMap[key] ?: 0.0 else 0.0
+            // 0 dB -> 1f (passthrough bit a bit), sin importar el estado del ajuste.
+            val factor = 10.0.pow(gainDb / 20.0).toFloat().coerceIn(0.25f, 3.2f)
+            gainProcessor?.gainFactor = if (enabled) factor else 1f
+        }
     }
 
     // ---- Ahorro de batería -------------------------------------------------

@@ -41,6 +41,7 @@ import com.lumi.player.ui.components.LumiFilterChip
 import com.lumi.player.ui.components.LumiGhostButton
 import com.lumi.player.ui.components.MonoLabel
 import com.lumi.player.ui.components.RoundIconButton
+import com.lumi.player.ui.screens.settings.SettingSwitch
 import com.lumi.player.ui.theme.LumiBorderSoft
 import com.lumi.player.ui.theme.LumiMuted
 import com.lumi.player.ui.theme.LumiPink
@@ -63,6 +64,8 @@ fun TimerScreen(
     sleepMode: SleepMode = SleepMode.MINUTES,
     sleepSongsRemaining: Int = 0,
     onSetTimerSongs: (Int) -> Unit = {},
+    sleepFadeOut: Boolean = true,
+    onToggleSleepFade: (Boolean) -> Unit = {},
 ) {
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
@@ -171,6 +174,16 @@ fun TimerScreen(
                     )
                 }
             }
+        }
+
+        Spacer(Modifier.height(14.dp))
+        LumiCard {
+            SettingSwitch(
+                title = "Apagar con fundido",
+                subtitle = "Baja el volumen suavemente los últimos 30 segundos en vez de cortar de golpe.",
+                checked = sleepFadeOut,
+                onChange = onToggleSleepFade,
+            )
         }
 
         Spacer(Modifier.height(24.dp))

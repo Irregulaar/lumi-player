@@ -2,6 +2,7 @@ package com.lumi.player.data.db
 
 import androidx.room.Dao
 import androidx.room.Insert
+import androidx.room.MapColumn
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import kotlinx.coroutines.flow.Flow
@@ -39,6 +40,25 @@ interface PlayEventDao {
     suspend fun updateListened(id: Long, listenedMs: Long)
 
     @Query("DELETE FROM play_events")
+    suspend fun clear()
+}
+
+@Dao
+interface TrackGainDao {
+    @Query("SELECT * FROM track_gains")
+    fun observeAll(): Flow<List<TrackGainEntity>>
+
+    /** Maps trackKey -> gainDb for every analysed track. */
+    @Query("SELECT trackKey, gainDb FROM track_gains")
+    suspend fun getAllMap(): Map<
+        @MapColumn(columnName = "trackKey") String,
+        @MapColumn(columnName = "gainDb") Double,
+        >
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putAll(entries: List<TrackGainEntity>)
+
+    @Query("DELETE FROM track_gains")
     suspend fun clear()
 }
 

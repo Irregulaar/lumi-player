@@ -78,6 +78,9 @@ fun SettingsScreen(
     onSetSpeed: (Float) -> Unit,
     backupJsonProvider: suspend () -> String = { "" },
     restoreBackupJson: suspend (String) -> Boolean = { false },
+    onAnalyzeLoudness: () -> Unit = {},
+    loudnessScanProgress: String? = null,
+    onCheckForUpdates: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val backupContext = LocalContext.current
@@ -122,7 +125,14 @@ fun SettingsScreen(
         )
         SettingsSection.APPEARANCE -> AppearanceSection(settings) { sectionName = null }
         SettingsSection.VISUALIZER -> VisualizerSection(settings) { sectionName = null }
-        SettingsSection.AUDIO -> AudioSection(settings, player, { sectionName = null }, onSetSpeed)
+        SettingsSection.AUDIO -> AudioSection(
+            settings = settings,
+            player = player,
+            onBack = { sectionName = null },
+            onSetSpeed = onSetSpeed,
+            loudnessScanProgress = loudnessScanProgress,
+            onAnalyzeLoudness = onAnalyzeLoudness,
+        )
         SettingsSection.INTERFACE -> InterfaceSection(settings) { sectionName = null }
         SettingsSection.PLAYER -> PlayerOptionsSection(settings) { sectionName = null }
         SettingsSection.BATTERY -> BatterySection(settings) { sectionName = null }
@@ -148,6 +158,7 @@ fun SettingsScreen(
             onImportBackup = {
                 importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
             },
+            onCheckForUpdates = onCheckForUpdates,
         )
     }
 }

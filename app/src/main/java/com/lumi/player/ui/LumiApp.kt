@@ -1,8 +1,15 @@
 package com.lumi.player.ui
 
+import android.app.DownloadManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -31,18 +38,26 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.SmartDisplay
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -52,6 +67,10 @@ import com.lumi.player.data.MediaPermissions
 import com.lumi.player.data.db.DownloadEntity
 import com.lumi.player.data.model.DownloadStatus
 import com.lumi.player.data.model.Track
+import com.lumi.player.data.update.UpdateChecker
+import com.lumi.player.data.update.UpdateDownloader
+import com.lumi.player.data.update.UpdateInfo
+import com.lumi.player.data.update.UpdateInstaller
 import com.lumi.player.ui.i18n.tr
 import com.lumi.player.ui.components.LumiBackground
 import com.lumi.player.ui.components.LumiBottomBar
@@ -60,6 +79,7 @@ import com.lumi.player.ui.components.MiniPlayer
 import com.lumi.player.ui.components.TabSpec
 import com.lumi.player.ui.onboarding.OnboardingModal
 import com.lumi.player.ui.screens.DownloadsScreen
+import com.lumi.player.ui.screens.DuplicatesScreen
 import com.lumi.player.ui.screens.LibraryScreen
 import com.lumi.player.ui.screens.MoreScreen
 import com.lumi.player.ui.screens.PlayerScreen
@@ -67,12 +87,19 @@ import com.lumi.player.ui.screens.SearchScreen
 import com.lumi.player.ui.screens.TimerScreen
 import com.lumi.player.ui.screens.SettingsScreen
 import com.lumi.player.ui.screens.StatsScreen
+import com.lumi.player.ui.theme.LumiMuted
+import com.lumi.player.ui.theme.LumiSurface
+import com.lumi.player.ui.theme.LumiText
 import com.lumi.player.ui.vm.DownloadsViewModel
 import com.lumi.player.ui.vm.LibraryViewModel
 import com.lumi.player.ui.vm.PlayerViewModel
 import com.lumi.player.ui.vm.SearchViewModel
 import com.lumi.player.ui.vm.SettingsViewModel
 import com.lumi.player.ui.vm.StatsViewModel
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class AppTab(val id: String, val label: String) {
     MUSIC("music", "Música"),
@@ -80,7 +107,7 @@ private enum class AppTab(val id: String, val label: String) {
     MORE("more", "Más"),
 }
 
-private enum class AppOverlay { NONE, PLAYER, SETTINGS, STATS, DOWNLOADS, TIMER }
+private enum class AppOverlay { NONE, PLAYER, SETTINGS, STATS, DOWNLOADS, TIMER, DUPLICATES }
 
 @Composable
 fun LumiApp() {
@@ -99,12 +126,18 @@ fun LumiApp() {
     val search by searchVm.state.collectAsStateWithLifecycle()
     val downloads by downloadsVm.downloads.collectAsStateWithLifecycle()
     val downloadsPaused by downloadsVm.paused.collectAsStateWithLifecycle()
+    val sleepFadeOut by settings.sleepFadeOut.state.collectAsStateWithLifecycle()
+    val cleanStats by settings.cleanStats.state.collectAsStateWithLifecycle()
+    val loudnessProgress by settingsVm.loudnessScanProgress.collectAsStateWithLifecycle()
     val stats by statsVm.state.collectAsStateWithLifecycle()
     val engine by searchVm.engine.collectAsStateWithLifecycle()
 
     val onboardingDone by settings.onboardingDone.state.collectAsStateWithLifecycle()
     val showMiniPlayer by settings.showMiniPlayer.state.collectAsStateWithLifecycle()
     val showNavLabels by settings.showNavLabels.state.collectAsStateWithLifecycle()
+    val onlyWifiDownloads by settings.onlyWifiDownloads.state.collectAsStateWithLifecycle()
+    val lastUpdateCheckAtMs by settings.lastUpdateCheckAtMs.state.collectAsStateWithLifecycle()
+    val dismissedUpdateCode by settings.dismissedUpdateCode.state.collectAsStateWithLifecycle()
 
     var tab by rememberSaveable { mutableStateOf(AppTab.MUSIC) }
     var overlay by rememberSaveable { mutableStateOf(AppOverlay.NONE) }
@@ -258,6 +291,179 @@ fun LumiApp() {
         tab = AppTab.MUSIC
     }
 
+    // --- Actualizaciones dentro de la app -----------------------------------
+    // Comprobación silenciosa al abrir (máximo una vez cada 20 h), diálogo con
+    // las notas de la versión, descarga con el DownloadManager del sistema y
+    // verificación SHA-256 antes de lanzar el instalador de Android.
+    val currentVersionCode = remember(context) { appVersionCode(context) }
+
+    var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
+    var updateDialogOpen by remember { mutableStateOf(false) }
+    // Un incremento de este token fuerza una comprobación manual: ignora el
+    // límite de 20 h y el «Más tarde». El orquestador lo conecta al botón
+    // «Buscar actualizaciones» de Ajustes mediante `onCheckForUpdates`.
+    var updateForceToken by remember { mutableIntStateOf(0) }
+    var pendingDownloadId by remember { mutableStateOf(-1L) }
+    var pendingSha by remember { mutableStateOf("") }
+    val updateScope = rememberCoroutineScope()
+
+    // El receptor de descargas no es composable: los textos se resuelven aquí.
+    val installPermissionMsg = tr(
+        "Permitir instalar desde esta app para completar la actualización",
+    )
+    val shaMismatchMsg = tr("El archivo descargado no coincide con la versión publicada")
+    val downloadFailedMsg = tr("No se pudo iniciar la descarga")
+    val updateCheckFailedMsg = tr("No se pudo buscar actualizaciones. Revisá tu conexión.")
+    val upToDateMsg = tr("Ya estás en la última versión")
+
+    LaunchedEffect(updateForceToken) {
+        val manual = updateForceToken > 0
+        if (!manual) {
+            val last = lastUpdateCheckAtMs
+            val now = System.currentTimeMillis()
+            if (last > 0L && now - last < UPDATE_CHECK_INTERVAL_MS) {
+                return@LaunchedEffect
+            }
+            if (onlyWifiDownloads && !isOnWifi(context)) return@LaunchedEffect
+        }
+        val info = UpdateChecker.fetchLatest()
+        if (info == null) {
+            if (manual) {
+                Toast.makeText(
+                    context,
+                    updateCheckFailedMsg,
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+            return@LaunchedEffect
+        }
+        settings.lastUpdateCheckAtMs.set(System.currentTimeMillis())
+        if (!UpdateChecker.isNewer(info, currentVersionCode)) {
+            if (manual) {
+                Toast.makeText(
+                    context,
+                    upToDateMsg,
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+            return@LaunchedEffect
+        }
+        if (!manual && info.versionCode == dismissedUpdateCode) return@LaunchedEffect
+        updateInfo = info
+        updateDialogOpen = true
+    }
+
+    DisposableEffect(pendingDownloadId) {
+        val downloadId = pendingDownloadId
+        if (downloadId < 0L) return@DisposableEffect onDispose { }
+        val expectedSha = pendingSha
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(receiverContext: Context?, intent: Intent?) {
+                if (intent?.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
+                val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+                if (id != downloadId) return
+                pendingDownloadId = -1L
+                updateScope.launch {
+                    handleUpdateDownload(
+                        context = context,
+                        downloadId = downloadId,
+                        expectedSha = expectedSha,
+                        installPermissionMsg = installPermissionMsg,
+                        shaMismatchMsg = shaMismatchMsg,
+                    )
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+            // EXPORTED a propósito: ACTION_DOWNLOAD_COMPLETE lo emite el
+            // DownloadManager del sistema (otra app privilegiada) y con
+            // NOT_EXPORTED no se entrega. Es inofensivo: filtramos por id y
+            // verificamos SHA-256 antes de instalar nada.
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+        onDispose { runCatching { context.unregisterReceiver(receiver) } }
+    }
+
+    val update = updateInfo
+    if (update != null && updateDialogOpen) {
+        // Si el teléfono está por debajo del mínimo soportado, la actualización
+        // es obligatoria: sin «Más tarde» ni cierre por toque fuera.
+        val forced = currentVersionCode < update.minVersionCode
+        // «Más tarde»: recuerda esta versión para no volver a preguntar. Si la
+        // actualización es obligatoria no hay botón de descarte.
+        val dismissLater: (@Composable () -> Unit)? = if (forced) {
+            null
+        } else {
+            {
+                TextButton(
+                    onClick = {
+                        settings.dismissedUpdateCode.set(update.versionCode)
+                        updateInfo = null
+                        updateDialogOpen = false
+                    },
+                ) {
+                    Text(tr("Más tarde"), color = LumiMuted)
+                }
+            }
+        }
+        AlertDialog(
+            onDismissRequest = {
+                if (!forced) {
+                    settings.dismissedUpdateCode.set(update.versionCode)
+                    updateInfo = null
+                    updateDialogOpen = false
+                }
+            },
+            containerColor = LumiSurface,
+            titleContentColor = LumiText,
+            textContentColor = LumiMuted,
+            title = {
+                Text("${tr("Nueva versión disponible")} · ${update.versionName}")
+            },
+            text = {
+                val notes = clipUpdateNotes(update.notes)
+                Text(
+                    if (notes.isBlank()) {
+                        tr("Hay una versión más reciente de Lumi lista para instalar.")
+                    } else {
+                        notes
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val picked = UpdateChecker.pickApk(update)
+                        if (picked != null) {
+                            runCatching { UpdateDownloader.enqueue(context, picked.first) }
+                                .onSuccess { id ->
+                                    pendingDownloadId = id
+                                    pendingSha = picked.second
+                                }
+                                .onFailure {
+                                    Toast.makeText(
+                                        context,
+                                        downloadFailedMsg,
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                        } else {
+                            Toast.makeText(context, downloadFailedMsg, Toast.LENGTH_LONG)
+                                .show()
+                        }
+                        updateDialogOpen = false
+                    },
+                ) {
+                    Text(tr("Descargar ahora"))
+                }
+            },
+            dismissButton = dismissLater,
+        )
+    }
+
     // --- Transición de pestañas: una sola página ----------------------------
     // Se compone SOLO la pestaña destino. Componer saliente + entrante a la vez
     // (ambas son pantallas pesadas con listas perezosas) dejaba el reloj de
@@ -361,6 +567,7 @@ fun LumiApp() {
                 onOpenDownloads = { overlay = AppOverlay.DOWNLOADS },
                 onOpenSettings = { overlay = AppOverlay.SETTINGS },
                 onOpenTimer = { overlay = AppOverlay.TIMER },
+                onOpenDuplicates = { overlay = AppOverlay.DUPLICATES },
             )
         }
     }
@@ -481,6 +688,8 @@ fun LumiApp() {
                 sleepMode = player.sleepMode,
                 sleepSongsRemaining = player.sleepSongsRemaining,
                 onSetTimerSongs = playerVm::setSleepTimerSongs,
+                sleepFadeOut = sleepFadeOut,
+                onToggleSleepFade = { settings.sleepFadeOut.set(it) },
             )
         }
 
@@ -504,6 +713,9 @@ fun LumiApp() {
                 onSetSpeed = playerVm::setSpeed,
                 backupJsonProvider = { settingsVm.backupJson() },
                 restoreBackupJson = { text -> settingsVm.restoreBackupJson(text) },
+                onAnalyzeLoudness = settingsVm::startLoudnessScan,
+                loudnessScanProgress = loudnessProgress,
+                onCheckForUpdates = { updateForceToken++ },
             )
         }
 
@@ -517,6 +729,8 @@ fun LumiApp() {
                 onSetPeriod = statsVm::setPeriod,
                 onExportCsv = statsVm::exportCsv,
                 onBack = { overlay = AppOverlay.NONE },
+                cleanStats = cleanStats,
+                onToggleCleanStats = { settings.cleanStats.set(it) },
             )
         }
 
@@ -564,8 +778,92 @@ fun LumiApp() {
             )
         }
 
+        AnimatedVisibility(
+            visible = overlay == AppOverlay.DUPLICATES,
+            enter = overlayEnter,
+            exit = overlayExit,
+        ) {
+            DuplicatesScreen(
+                tracks = library.allTracks,
+                onBack = { overlay = AppOverlay.NONE },
+                onDeleted = { libraryVm.refresh() },
+            )
+        }
+
         if (!onboardingDone) {
             OnboardingModal(settings = settings)
+        }
+    }
+}
+
+/** Comprobación automática de actualizaciones: como mucho una cada 20 h. */
+private const val UPDATE_CHECK_INTERVAL_MS = 20L * 60L * 60L * 1000L
+
+/** versionCode instalado (0 si el PackageManager no responde). */
+private fun appVersionCode(context: Context): Long = runCatching {
+    val info = context.packageManager.getPackageInfo(context.packageName, 0)
+    PackageInfoCompat.getLongVersionCode(info)
+}.getOrDefault(0L)
+
+private fun isOnWifi(context: Context): Boolean = runCatching {
+    val manager =
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    val caps = manager.getNetworkCapabilities(manager.activeNetwork)
+    caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+}.getOrDefault(false)
+
+/** Notas de la versión recortadas para que el diálogo no crezca sin límite. */
+private fun clipUpdateNotes(raw: String): String {
+    val trimmed = raw.trim()
+    return if (trimmed.length <= 600) trimmed else trimmed.take(600).trimEnd() + "…"
+}
+
+/**
+ * Al terminar la descarga comprueba que el APK es el publicado (SHA-256) y
+ * lanza el instalador; si falta el permiso del sistema abre la pantalla para
+ * concederlo.
+ */
+private suspend fun handleUpdateDownload(
+    context: Context,
+    downloadId: Long,
+    expectedSha: String,
+    installPermissionMsg: String,
+    shaMismatchMsg: String,
+) {
+    runCatching {
+        val manager =
+            context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val cursor = manager.query(DownloadManager.Query().setFilterById(downloadId))
+            ?: return@runCatching
+        cursor.use { row ->
+            if (!row.moveToFirst()) return@runCatching
+            val statusIndex = row.getColumnIndex(DownloadManager.COLUMN_STATUS)
+            val status = if (statusIndex >= 0) row.getInt(statusIndex) else -1
+            if (status != DownloadManager.STATUS_SUCCESSFUL) return@runCatching
+
+            val contentUri = manager.getUriForDownloadedFile(downloadId)
+                ?: return@runCatching
+            val localIndex = row.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
+            val localPath = if (localIndex >= 0) {
+                row.getString(localIndex)?.let { Uri.parse(it).path }
+            } else {
+                null
+            }
+            val file = localPath?.let(::File) ?: return@runCatching
+            if (!file.exists()) return@runCatching
+
+            val actual = withContext(Dispatchers.IO) { UpdateDownloader.sha256Of(file) }
+            if (expectedSha.isNotBlank() && actual.equals(expectedSha, ignoreCase = true)) {
+                if (UpdateInstaller.canInstall(context)) {
+                    context.startActivity(UpdateInstaller.installIntent(context, contentUri))
+                } else {
+                    Toast.makeText(context, installPermissionMsg, Toast.LENGTH_LONG).show()
+                    context.startActivity(UpdateInstaller.installPermissionIntent(context))
+                }
+            } else {
+                runCatching { file.delete() }
+                Toast.makeText(context, shaMismatchMsg, Toast.LENGTH_LONG).show()
+            }
         }
     }
 }

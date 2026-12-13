@@ -44,10 +44,12 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -56,6 +58,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -100,6 +103,7 @@ import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -679,11 +683,22 @@ internal fun LyricsSheet(
     onSeek: (Long) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val baseQuery = remember(track.key) { lyricsQueryFor(track) }
     var loading by remember(track.key) { mutableStateOf(true) }
     var content by remember(track.key) { mutableStateOf<LyricsPayload?>(null) }
     var retryToken by remember(track.key) { mutableStateOf(0) }
+    var manualOverride by remember(track.key) { mutableStateOf(false) }
+    var manualOpen by remember(track.key) { mutableStateOf(false) }
+    var manualTitle by remember(track.key) { mutableStateOf(baseQuery.title) }
+    var manualArtist by remember(track.key) { mutableStateOf(baseQuery.artist) }
+    var manualLoading by remember(track.key) { mutableStateOf(false) }
+    var manualResult by remember(track.key) { mutableStateOf<ManualSearchResult?>(null) }
+    var manualError by remember(track.key) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
     val retry: () -> Unit = {
         LyricsCache.clear(track.key)
+        manualOverride = false
         retryToken++
     }
 
@@ -691,21 +706,80 @@ internal fun LyricsSheet(
         loading = true
         content = null
         try {
-            content = when (val cached = LyricsCache.read(track.key)) {
+            val cached = LyricsCache.read(track.key)
+            val fetched: LyricsPayload? = when (cached) {
                 is LyricsCacheRead.Hit -> cached.payload
                 is LyricsCacheRead.Miss -> null
-                is LyricsCacheRead.Absent -> {
-                    val fetched = withContext(Dispatchers.IO) { fetchLyrics(track) }
-                    LyricsCache.store(track.key, fetched)
-                    fetched
-                }
+                is LyricsCacheRead.Absent -> withContext(Dispatchers.IO) { fetchLyrics(track) }
+            }
+            // Una búsqueda manual elegida mientras cargaba la automática manda.
+            if (!manualOverride) {
+                if (cached is LyricsCacheRead.Absent) LyricsCache.store(track.key, fetched)
+                content = fetched
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Throwable) {
-            content = null
+            if (!manualOverride) content = null
         }
         loading = false
+    }
+
+    // Resultado manual: pisa el automático y queda cacheado para esta canción.
+    val applyManualPayload: (LyricsPayload) -> Unit = { payload ->
+        LyricsCache.store(track.key, payload)
+        manualOverride = true
+        content = payload
+        loading = false
+        manualOpen = false
+        manualResult = null
+        manualError = false
+    }
+
+    val runManualSearch: () -> Unit = {
+        manualLoading = true
+        manualError = false
+        manualResult = null
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    manualLyricsSearch(manualTitle, manualArtist, track)
+                }
+                when (result) {
+                    is ManualSearchResult.Exact -> applyManualPayload(result.payload)
+                    else -> manualResult = result
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                manualError = true
+            } finally {
+                manualLoading = false
+            }
+        }
+    }
+
+    val pickCandidate: (ManualLyricsCandidate) -> Unit = { candidate ->
+        manualLoading = true
+        manualError = false
+        scope.launch {
+            try {
+                val payload = withContext(Dispatchers.IO) {
+                    resolveManualCandidate(candidate)
+                }
+                if (payload == null) {
+                    manualError = true
+                } else {
+                    applyManualPayload(payload)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                manualError = true
+            } finally {
+                manualLoading = false
+            }
+        }
     }
 
     Column(
@@ -732,53 +806,270 @@ internal fun LyricsSheet(
         }
         Spacer(Modifier.height(12.dp))
 
-        val lyrics = content
-        when {
-            loading -> {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 120.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    InlineSpinner()
-                    Spacer(Modifier.width(9.dp))
-                    Text(
-                        text = tr("Buscando letra…"),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = LumiMuted,
-                    )
+        LyricsPillButton(
+            text = tr("Buscar manualmente"),
+            icon = Icons.Rounded.Search,
+            active = manualOpen,
+            onClick = {
+                manualOpen = !manualOpen
+                if (manualOpen) {
+                    manualError = false
+                    manualResult = null
                 }
+            },
+        )
+        Spacer(Modifier.height(12.dp))
+
+        if (manualOpen) {
+            ManualLyricsSearchPanel(
+                title = manualTitle,
+                artist = manualArtist,
+                onTitleChange = { manualTitle = it },
+                onArtistChange = { manualArtist = it },
+                loading = manualLoading,
+                error = manualError,
+                result = manualResult,
+                onSearch = runManualSearch,
+                onPick = pickCandidate,
+            )
+        } else {
+            val lyrics = content
+            when {
+                loading -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 120.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        InlineSpinner()
+                        Spacer(Modifier.width(9.dp))
+                        Text(
+                            text = tr("Buscando letra…"),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = LumiMuted,
+                        )
+                    }
+                }
+
+                lyrics == null -> LyricsMissing(onRetry = retry)
+
+                lyrics.synced.isNotEmpty() -> SyncedLyricsList(
+                    lines = lyrics.synced,
+                    positionMs = positionMs,
+                    onSeek = onSeek,
+                )
+
+                lyrics.instrumental -> LyricsMessage(tr("Pista instrumental"))
+
+                lyrics.plain.isNotBlank() -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 460.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        Text(
+                            text = lyrics.plain,
+                            modifier = Modifier.padding(bottom = 12.dp),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = LumiText,
+                        )
+                    }
+                }
+
+                else -> LyricsMissing(onRetry = retry)
             }
+        }
+    }
+}
 
-            lyrics == null -> LyricsMissing(onRetry = retry)
+/** Botón tipo píldora reutilizado por la búsqueda manual de letras. */
+@Composable
+private fun LyricsPillButton(
+    text: String,
+    icon: ImageVector? = null,
+    active: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val tint = if (enabled) LumiPink else LumiMutedDim
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(
+                LumiPink.copy(
+                    alpha = when {
+                        !enabled -> 0.05f
+                        active -> 0.22f
+                        else -> 0.12f
+                    },
+                ),
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            color = tint,
+        )
+    }
+}
 
-            lyrics.synced.isNotEmpty() -> SyncedLyricsList(
-                lines = lyrics.synced,
-                positionMs = positionMs,
-                onSeek = onSeek,
+@Composable
+private fun ManualLyricsSearchPanel(
+    title: String,
+    artist: String,
+    onTitleChange: (String) -> Unit,
+    onArtistChange: (String) -> Unit,
+    loading: Boolean,
+    error: Boolean,
+    result: ManualSearchResult?,
+    onSearch: () -> Unit,
+    onPick: (ManualLyricsCandidate) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth()) {
+        OutlinedTextField(
+            value = title,
+            onValueChange = onTitleChange,
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            label = { Text(tr("Título")) },
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = artist,
+            onValueChange = onArtistChange,
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            label = { Text(tr("Artista")) },
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            LyricsPillButton(
+                text = tr("Buscar"),
+                icon = Icons.Rounded.Search,
+                enabled = title.isNotBlank() && !loading,
+                onClick = onSearch,
+            )
+            if (loading) {
+                Spacer(Modifier.width(10.dp))
+                InlineSpinner()
+            }
+        }
+        when {
+            error -> ManualLyricsNotice(
+                tr("No se pudo cargar la letra. Revisá tu conexión o probá otra versión."),
             )
 
-            lyrics.instrumental -> LyricsMessage(tr("Pista instrumental"))
+            result is ManualSearchResult.Empty -> ManualLyricsNotice(
+                tr("Sin resultados para esa búsqueda"),
+            )
 
-            lyrics.plain.isNotBlank() -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 460.dp)
-                        .verticalScroll(rememberScrollState()),
-                ) {
+            result is ManualSearchResult.Candidates -> {
+                Spacer(Modifier.height(6.dp))
+                ManualLyricsCandidateList(items = result.items, onPick = onPick)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ManualLyricsNotice(text: String) {
+    Text(
+        text = text,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp),
+        style = MaterialTheme.typography.bodySmall,
+        color = LumiMutedDim,
+        textAlign = TextAlign.Center,
+    )
+}
+
+@Composable
+private fun ManualLyricsCandidateList(
+    items: List<ManualLyricsCandidate>,
+    onPick: (ManualLyricsCandidate) -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 280.dp),
+        contentPadding = PaddingValues(vertical = 4.dp),
+    ) {
+        itemsIndexed(
+            items = items,
+            key = { index, candidate ->
+                "$index-${candidate.title}-${candidate.durationSec ?: -1L}"
+            },
+        ) { _, candidate ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onPick(candidate) }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = lyrics.plain,
-                        modifier = Modifier.padding(bottom = 12.dp),
-                        style = MaterialTheme.typography.bodyLarge,
+                        text = candidate.title,
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodyMedium,
                         color = LumiText,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (candidate.hasSyncedLyrics) {
+                            tr("Sincronizada")
+                        } else {
+                            tr("Plana")
+                        },
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                if (candidate.hasSyncedLyrics) {
+                                    LumiPink.copy(alpha = 0.14f)
+                                } else {
+                                    LumiMuted.copy(alpha = 0.14f)
+                                },
+                            )
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (candidate.hasSyncedLyrics) LumiPink else LumiMuted,
+                    )
+                }
+                val meta = listOfNotNull(
+                    candidate.artist.takeIf { it.isNotBlank() },
+                    candidate.album?.takeIf { it.isNotBlank() },
+                    candidate.durationSec?.takeIf { it > 0L }
+                        ?.let { formatDuration(it * 1_000L) },
+                ).joinToString(" · ")
+                if (meta.isNotEmpty()) {
+                    Text(
+                        text = meta,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LumiMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-
-            else -> LyricsMissing(onRetry = retry)
         }
     }
 }
@@ -978,6 +1269,23 @@ private data class LyricsCandidate(
     val score: Double,
 )
 
+/** Fila elegible de la búsqueda manual (puede no traer la letra en el payload). */
+private data class ManualLyricsCandidate(
+    val title: String,
+    val artist: String,
+    val album: String?,
+    val durationSec: Long?,
+    val hasSyncedLyrics: Boolean,
+    val payload: LyricsPayload?,
+)
+
+private sealed interface ManualSearchResult {
+    class Exact(val payload: LyricsPayload) : ManualSearchResult
+    class Candidates(val items: List<ManualLyricsCandidate>) : ManualSearchResult
+    object Empty : ManualSearchResult
+    object Error : ManualSearchResult
+}
+
 private fun encodeParam(value: String): String = URLEncoder.encode(value, "UTF-8")
 
 private fun encodePathSegment(value: String): String =
@@ -1082,17 +1390,20 @@ private fun payloadFromJson(json: JSONObject): LyricsPayload? {
     return LyricsPayload(synced = synced, plain = plain, instrumental = instrumental)
 }
 
-private fun scoreCandidate(query: LyricsQuery, json: JSONObject): LyricsCandidate? {
-    val payload = payloadFromJson(json) ?: return null
+/** Puntuación compartida por la búsqueda automática y la manual. */
+private fun lyricsRelevanceScore(
+    query: LyricsQuery,
+    json: JSONObject,
+    hasSyncedLyrics: Boolean,
+): Double {
     val titleScore = tokenScore(lyricTokens(query.title), lyricTokens(json.optString("trackName")))
-    if (titleScore < 0.45) return null
     val artistScore = if (query.artist.isBlank()) {
         0.6
     } else {
         tokenScore(lyricTokens(query.artist), lyricTokens(json.optString("artistName")))
     }
     var score = titleScore * 0.55 + artistScore * 0.25
-    if (payload.synced.isNotEmpty()) score += 0.12
+    if (hasSyncedLyrics) score += 0.12
     val candidateDuration = json.optDouble("duration", Double.NaN)
     val duration = if (candidateDuration.isNaN()) null else candidateDuration.toLong()
     val queryDuration = query.durationSec
@@ -1109,7 +1420,17 @@ private fun scoreCandidate(query: LyricsQuery, json: JSONObject): LyricsCandidat
     if (album != null) {
         score += tokenScore(lyricTokens(album), lyricTokens(json.optString("albumName"))) * 0.05
     }
-    return LyricsCandidate(payload = payload, score = score)
+    return score
+}
+
+private fun scoreCandidate(query: LyricsQuery, json: JSONObject): LyricsCandidate? {
+    val payload = payloadFromJson(json) ?: return null
+    val titleScore = tokenScore(lyricTokens(query.title), lyricTokens(json.optString("trackName")))
+    if (titleScore < 0.45) return null
+    return LyricsCandidate(
+        payload = payload,
+        score = lyricsRelevanceScore(query, json, payload.synced.isNotEmpty()),
+    )
 }
 
 private fun lrclibGet(
@@ -1180,6 +1501,102 @@ private fun fetchLyrics(track: Track): LyricsPayload? {
     // (e) último recurso: letra sin sincronizar.
     lyricsOvhGet(query)?.let { return it }
     return null
+}
+
+/** Query manual: usa exactamente lo que escribió la persona (sólo limpia ruido). */
+private fun manualQueryFor(titleInput: String, artistInput: String, track: Track): LyricsQuery? {
+    var title = titleInput.trim()
+    if (title.isBlank()) return null
+    var artist = artistInput.trim()
+    // Si no cargó artista y pegó "Artista - Título", separamos como en la auto.
+    if (artist.isBlank()) {
+        val separator = TitleSeparator.find(title)
+        if (separator != null) {
+            val left = title.substring(0, separator.range.first).trim()
+            val right = title.substring(separator.range.last + 1).trim()
+            if (left.isNotEmpty() && right.isNotEmpty()) {
+                artist = left
+                title = right
+            }
+        }
+    }
+    return LyricsQuery(
+        title = cleanTitle(title).ifBlank { title },
+        artist = cleanArtist(artist),
+        album = null,
+        durationSec = (track.durationMs / 1_000L).takeIf { it > 0L },
+    )
+}
+
+private fun manualCandidatesFromJson(
+    query: LyricsQuery,
+    array: JSONArray,
+): List<ManualLyricsCandidate> {
+    val scored = mutableListOf<Pair<ManualLyricsCandidate, Double>>()
+    for (index in 0 until array.length()) {
+        val json = array.optJSONObject(index) ?: continue
+        val trackName = json.optString("trackName").trim()
+        if (trackName.isBlank()) continue
+        val artistName = json.optString("artistName").trim()
+        val albumName = json.optString("albumName").trim()
+        val durationValue = json.optDouble("duration", Double.NaN)
+        val durationSec = if (durationValue.isNaN()) {
+            null
+        } else {
+            durationValue.toLong().takeIf { it > 0L }
+        }
+        val payload = payloadFromJson(json)
+        val hasSyncedLyrics = payload?.synced?.isNotEmpty() == true
+        val candidate = ManualLyricsCandidate(
+            title = trackName,
+            artist = artistName,
+            album = albumName.takeIf { it.isNotEmpty() },
+            durationSec = durationSec,
+            hasSyncedLyrics = hasSyncedLyrics,
+            payload = payload,
+        )
+        scored += candidate to lyricsRelevanceScore(query, json, hasSyncedLyrics)
+    }
+    // La elección manual manda: mostramos las mejores aunque queden bajo el
+    // umbral que usa la búsqueda automática.
+    return scored
+        .sortedByDescending { it.second }
+        .take(10)
+        .map { it.first }
+}
+
+private fun manualLyricsSearch(
+    titleInput: String,
+    artistInput: String,
+    track: Track,
+): ManualSearchResult {
+    val query = manualQueryFor(titleInput, artistInput, track) ?: return ManualSearchResult.Empty
+    // (a) exacta con los valores escritos (álbum vacío, duración de la canción).
+    lrclibGet(query, includeAlbum = false, includeDuration = query.durationSec != null)
+        ?.let { return ManualSearchResult.Exact(it) }
+    // (b) lista de candidatos para que la persona elija la versión correcta.
+    val params = buildList {
+        add("track_name=" + encodeParam(query.title))
+        if (query.artist.isNotBlank()) add("artist_name=" + encodeParam(query.artist))
+    }
+    val body = httpGetText("https://lrclib.net/api/search?" + params.joinToString("&"))
+        ?: return ManualSearchResult.Error
+    val array = runCatching { JSONArray(body) }.getOrNull() ?: return ManualSearchResult.Error
+    val items = manualCandidatesFromJson(query, array)
+    return if (items.isEmpty()) ManualSearchResult.Empty else ManualSearchResult.Candidates(items)
+}
+
+/** Algunos resultados de /search vienen sin letra: se completa vía /api/get. */
+private fun resolveManualCandidate(candidate: ManualLyricsCandidate): LyricsPayload? {
+    candidate.payload?.let { return it }
+    val params = buildList {
+        add("track_name=" + encodeParam(candidate.title))
+        if (candidate.artist.isNotBlank()) add("artist_name=" + encodeParam(candidate.artist))
+        candidate.durationSec?.takeIf { it > 0L }?.let { add("duration=$it") }
+    }
+    val body = httpGetText("https://lrclib.net/api/get?" + params.joinToString("&")) ?: return null
+    val json = runCatching { JSONObject(body) }.getOrNull() ?: return null
+    return payloadFromJson(json)
 }
 
 private fun parseSyncedLyrics(raw: String): List<LyricLine> {

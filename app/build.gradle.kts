@@ -23,8 +23,8 @@ android {
         applicationId = "com.lumi.player"
         minSdk = 26
         targetSdk = 35
-        versionCode = 18
-        versionName = "1.9.6"
+        versionCode = 19
+        versionName = "1.9.7"
 
         vectorDrawables.useSupportLibrary = true
         resourceConfigurations += listOf("es")
