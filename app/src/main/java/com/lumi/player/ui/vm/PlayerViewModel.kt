@@ -80,11 +80,18 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
      */
     private val transportMutex = Mutex()
 
-    /** Índice objetivo del último salto encadenado (-1 = ninguno pendiente). */
-    private var desiredSkipIndex = -1
+    /**
+     * Bloqueo anti-spam de next/previous: hasta este uptime (y mientras haya un
+     * salto en vuelo) los toques de salto se ignoran por completo. Evita emitir
+     * un segundo seek sobre una transición que todavía no ha aterrizado.
+     */
+    private var skipLockoutUntilMs = 0L
 
-    /** uptime del último salto encadenado, para el timeout de seguridad. */
-    private var desiredSkipAtMs = 0L
+    /** Índice pedido por el salto en vuelo (-1 = ninguno). */
+    private var inFlightSkipTarget = -1
+
+    /** uptime en que se emitió el salto en vuelo, para el timeout de seguridad. */
+    private var inFlightSkipAtMs = 0L
 
     private val _state = MutableStateFlow(PlayerUiState())
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
@@ -102,10 +109,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            // El salto encadenado ya llegó a su destino: dejamos de arrastrarlo.
-            if (desiredSkipIndex >= 0 && controller?.currentMediaItemIndex == desiredSkipIndex) {
-                desiredSkipIndex = -1
-            }
+            // El salto en vuelo llegó a su destino: se libera el bloqueo.
+            onSkipLanded(controller?.currentMediaItemIndex ?: -1)
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
                 val snapshot = _state.value
                 // Cuenta la canción actual: al pasar a la siguiente se descuenta una.
@@ -133,6 +138,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
+            // Segundo punto de aterrizaje: si la pista nueva ya está lista, el
+            // salto terminó aunque la transición se haya perdido.
+            if (playbackState == Player.STATE_READY) {
+                onSkipLanded(controller?.currentMediaItemIndex ?: -1)
+            }
             refresh()
         }
 
@@ -207,7 +217,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (tracks.isEmpty()) return
         cancelSleepFade()
         withController { player ->
-            desiredSkipIndex = -1
+            resetSkipGuards()
             val index = startIndex.coerceIn(0, tracks.lastIndex)
             player.shuffleModeEnabled = shuffle
             player.setMediaItems(
@@ -241,90 +251,108 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun next() {
         cancelSleepFade()
-        withController { player ->
-            val count = player.mediaItemCount
-            if (count <= 0) {
-                desiredSkipIndex = -1
-                return@withController
-            }
-            val pending = pendingSkipIndex()
-            // Solo hay "vuelo": pedimos un índice al que el controlador todavía
-            // no ha llegado. Ahí no podemos preguntarle el siguiente (nos daría
-            // el mismo destino otra vez), así que encadenamos el índice.
-            val inFlight = pending >= 0 && pending != player.currentMediaItemIndex
-            val target = when {
-                inFlight && pending < count - 1 -> pending + 1
-                inFlight && player.repeatMode == Player.REPEAT_MODE_ALL -> 0
-                inFlight -> C.INDEX_UNSET
-                // Sincronizado: delegamos en ExoPlayer, que respeta shuffle,
-                // repeat-all (vuelta al inicio) y repeat-one (reinicia la actual).
-                else -> player.nextMediaItemIndex
-            }
-            if (target == C.INDEX_UNSET) return@withController
-            skipTo(player, target, pending)
-        }
+        withController { player -> moveByOne(player, forward = true) }
     }
 
     fun previous() {
         cancelSleepFade()
-        withController { player ->
-            val count = player.mediaItemCount
-            if (count <= 0) {
-                desiredSkipIndex = -1
-                return@withController
-            }
-            val pending = pendingSkipIndex()
-            // Reiniciar solo si no hay salto pendiente: justo después de un
-            // previous la posición reportada sigue siendo la de la canción
-            // anterior (> 4 s) y el reinicio se "comía" el toque.
-            if (pending < 0 && player.currentPosition > PREVIOUS_RESTART_MS) {
-                player.seekTo(0L)
-                return@withController
-            }
-            val inFlight = pending >= 0 && pending != player.currentMediaItemIndex
-            val target = when {
-                inFlight && pending > 0 -> pending - 1
-                inFlight && player.repeatMode == Player.REPEAT_MODE_ALL -> count - 1
-                inFlight -> 0
-                else -> {
-                    val previous = player.previousMediaItemIndex
-                    if (previous == C.INDEX_UNSET) 0 else previous
-                }
-            }
-            skipTo(player, target, pending)
-        }
+        withController { player -> moveByOne(player, forward = false) }
     }
 
     /**
-     * Registra [target] como destino del salto encadenado y lo aplica una sola
-     * vez. Si ya lo habíamos pedido, o el controlador ya está en ese índice con
-     * un salto en curso, no se vuelve a pedir: repetir el seek reiniciaría la
-     * canción a mitad de la transición.
+     * Salto de una pista con bloqueo anti-spam.
+     *
+     * Antes cada toque recalculaba el destino a partir de un índice del
+     * controlador que aún no reflejaba el salto anterior (o de una cadena de
+     * índices deseados que podía quedar por delante o por detrás del índice
+     * real). Dos toques rápidos emitían dos seeks distintos y, alternando
+     * next/previous, la cola iba y volvía sin parar: el título parpadeaba y la
+     * reproducción nunca arrancaba. Ahora, mientras un salto sigue en vuelo, el
+     * toque se descarta entero: jamás se emite un segundo seek sobre una
+     * transición en curso.
      */
-    private fun skipTo(player: MediaController, target: Int, pending: Int) {
-        if (target < 0 || target >= player.mediaItemCount) return
-        val alreadyRequested = pending == target
-        val alreadyThere = pending >= 0 && player.currentMediaItemIndex == target
-        if (!alreadyRequested && !alreadyThere) {
-            player.seekTo(target, 0L)
+    private fun moveByOne(player: MediaController, forward: Boolean) {
+        val count = player.mediaItemCount
+        if (count <= 0) {
+            resetSkipGuards()
+            return
         }
-        desiredSkipIndex = target
-        desiredSkipAtMs = SystemClock.uptimeMillis()
+        val now = SystemClock.uptimeMillis()
+        if (skipBlocked(player, now)) return
+
+        // "Anterior" con la canción ya avanzada la reinicia en lugar de saltar.
+        // El reinicio también bloquea el spam para que no alterne reinicio/salto.
+        if (!forward && player.currentPosition > PREVIOUS_RESTART_MS) {
+            player.seekTo(0L)
+            lockSkip(now, RESTART_LOCKOUT_MS)
+            return
+        }
+
+        // Mismas fuentes que antes: ExoPlayer resuelve shuffle, repeat-all
+        // (vuelta al inicio) y repeat-one (devuelve el índice actual).
+        val target = if (forward) {
+            player.nextMediaItemIndex
+        } else {
+            val previousIndex = player.previousMediaItemIndex
+            if (previousIndex == C.INDEX_UNSET) 0 else previousIndex
+        }
+        if (target < 0 || target >= count) return
+
+        // repeat-one o cola de una sola pista: el "salto" es un reinicio, que no
+        // dispara transición de pista. Se trata como tal para no dejar el
+        // bloqueo pendiente esperando un aterrizaje que nunca llega.
+        if (target == player.currentMediaItemIndex) {
+            player.seekTo(0L)
+            lockSkip(now, RESTART_LOCKOUT_MS)
+            return
+        }
+
+        player.seekTo(target, 0L)
+        inFlightSkipTarget = target
+        inFlightSkipAtMs = now
+        skipLockoutUntilMs = now + SKIP_LOCKOUT_MS
     }
 
     /**
-     * Objetivo pendiente vigente, o -1 si no hay ninguno. Si pasaron más de
-     * [SKIP_TIMEOUT_MS] la transición nunca llegó (servicio reiniciado, seek
-     * descartado...): se descarta y el próximo comando recalcula desde el
-     * reproductor.
+     * true si el último salto todavía no debe repetirse. Se apoya en dos
+     * señales: la ventana mínima [SKIP_LOCKOUT_MS] y el aterrizaje del índice
+     * pedido (o su caducidad a los [SKIP_FLIGHT_TIMEOUT_MS]).
      */
-    private fun pendingSkipIndex(): Int {
-        if (desiredSkipIndex < 0) return -1
-        if (SystemClock.uptimeMillis() - desiredSkipAtMs > SKIP_TIMEOUT_MS) {
-            desiredSkipIndex = -1
-            return -1
+    private fun skipBlocked(player: MediaController, now: Long): Boolean {
+        if (inFlightSkipTarget >= 0) {
+            val landed = player.currentMediaItemIndex == inFlightSkipTarget
+            val expired = now - inFlightSkipAtMs > SKIP_FLIGHT_TIMEOUT_MS
+            if (landed || expired) {
+                clearSkipFlight()
+            } else {
+                return true
+            }
         }
-        return desiredSkipIndex
+        return now < skipLockoutUntilMs
+    }
+
+    /** El salto en vuelo llegó a [index]: se libera para el próximo toque. */
+    private fun onSkipLanded(index: Int) {
+        if (inFlightSkipTarget >= 0 && index == inFlightSkipTarget) {
+            clearSkipFlight()
+        }
+    }
+
+    /** Bloqueo sin salto pendiente (reinicio de la pista actual). */
+    private fun lockSkip(now: Long, durationMs: Long) {
+        inFlightSkipTarget = -1
+        inFlightSkipAtMs = 0L
+        skipLockoutUntilMs = now + durationMs
+    }
+
+    private fun clearSkipFlight() {
+        inFlightSkipTarget = -1
+        inFlightSkipAtMs = 0L
+    }
+
+    private fun resetSkipGuards() {
+        clearSkipFlight()
+        skipLockoutUntilMs = 0L
     }
 
     fun seekTo(positionMs: Long) {
@@ -336,7 +364,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         cancelSleepFade()
         withController { player ->
             if (index in 0 until player.mediaItemCount) {
-                desiredSkipIndex = -1
+                resetSkipGuards()
                 player.seekTo(index, 0L)
                 player.play()
             }
@@ -670,8 +698,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private companion object {
-        /** Tiempo máximo que un salto encadenado puede quedar pendiente. */
-        const val SKIP_TIMEOUT_MS = 600L
+        /** Ventana mínima en la que un segundo salto se ignora. */
+        const val SKIP_LOCKOUT_MS = 300L
+
+        /** Máximo que un salto puede quedar "en vuelo" antes de liberarse. */
+        const val SKIP_FLIGHT_TIMEOUT_MS = 1_200L
+
+        /** Bloqueo tras reiniciar la canción (previous o repeat-one). */
+        const val RESTART_LOCKOUT_MS = 400L
 
         /** Posición a partir de la cual "anterior" reinicia la canción. */
         const val PREVIOUS_RESTART_MS = 4_000L

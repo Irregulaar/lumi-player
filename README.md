@@ -115,8 +115,8 @@ no browser, no hassle. 🎧</p>
 
 1. Download the APK of the latest version from
    [**Releases**](https://github.com/Irregulaar/lumi-player/releases):
-   - `Lumi-1.9.7-arm64.apk` — most current phones.
-   - `Lumi-1.9.7-armv7.apk` — older 32-bit devices.
+   - `Lumi-1.9.8-arm64.apk` — most current phones.
+   - `Lumi-1.9.8-armv7.apk` — older 32-bit devices.
 2. On your phone, allow installs from unknown sources for the downloaded
    file and open the APK.
 3. Updates install on top of older versions (same signature, nothing lost).
