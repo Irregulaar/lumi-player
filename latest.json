@@ -1,10 +1,10 @@
 {
-  "versionCode": 19,
-  "versionName": "1.9.7",
-  "notes": "In-app updates are here: Lumi can now check, download and install new versions for you. This release also adds volume normalization, a duplicate finder, A-Z index bar, global text-size scaling, sleep-timer fade-out, clean stats, manual lyrics search and rapid next/previous fixes.",
-  "apkArm64Url": "https://github.com/Irregulaar/lumi-player/releases/download/v1.9.7/Lumi-1.9.7-arm64.apk",
-  "apkArmv7Url": "https://github.com/Irregulaar/lumi-player/releases/download/v1.9.7/Lumi-1.9.7-armv7.apk",
-  "sha256Arm64": "b0e1b84e7a21156d46027f8744359c9106ec5efeb1682035127101c862f275f3",
-  "sha256Armv7": "5c66d9edd5769d9130122e6698c9028a74571f2306d4b888d2c1b156ad892d9f",
+  "versionCode": 20,
+  "versionName": "1.9.8",
+  "notes": "Hotfix: rapid next/previous taps no longer bounce forever between two tracks without playing. Everything else from 1.9.7 stays.",
+  "apkArm64Url": "https://github.com/Irregulaar/lumi-player/releases/download/v1.9.8/Lumi-1.9.8-arm64.apk",
+  "apkArmv7Url": "https://github.com/Irregulaar/lumi-player/releases/download/v1.9.8/Lumi-1.9.8-armv7.apk",
+  "sha256Arm64": "3d1c927a252bbb4c74c793c29c8043bfd3b59660f98728e9b5104bd66dcc3c55",
+  "sha256Armv7": "3507b20851488cbbcaafdeef1d302891bbf0f564fd312fce2f1d4469644b7a78",
   "minVersionCode": 0
 }
